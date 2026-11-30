@@ -1,2 +1,4 @@
-{:paths ["src"]
+{
+ :jolt/min-version "0.8.32"
+ :paths ["src"]
  :aliases {:test {:extra-paths ["test"]}}}
