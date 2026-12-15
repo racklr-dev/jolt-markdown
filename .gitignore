@@ -3,3 +3,4 @@ target/
 .jolt/
 .cache/
 *.jar
+__pycache__/

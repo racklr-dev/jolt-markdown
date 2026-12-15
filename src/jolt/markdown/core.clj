@@ -72,58 +72,140 @@
 
 ;; -- blocks -----------------------------------------------------------------
 
+(defn- hr-line?
+  [t]
+  (let [s (str/replace t " " "")
+        c (first s)]
+    (and c (contains? #{\- \* \_} c) (>= (count s) 3) (every? #(= c %) s))))
+
+(defn- table-row? [line]
+  (let [t (str/trim line)]
+    (and (str/starts-with? t "|")
+         (str/includes? (subs t 1) "|"))))
+
+(defn- table-delimiter? [line]
+  (let [t (str/trim line)]
+    (and (str/starts-with? t "|")
+         (str/includes? t "-")
+         (every? (fn [c] (or (Character/isWhitespace c)
+                             (contains? (set "|:-") c)))
+                 t))))
+
+(defn- split-table-row [line]
+  (let [t (str/trim line)
+        cells (str/split t #"[|]" -1)
+        cells (if (str/starts-with? t "|") (subvec cells 1) cells)
+        cells (if (and (seq cells) (str/blank? (peek cells))) (pop cells) cells)]
+    (mapv str/trim cells)))
+
+(defn- parse-table-aligns [delim-line]
+  (mapv (fn [c]
+          (cond
+            (and (str/starts-with? c ":") (str/ends-with? c ":")) :center
+            (str/ends-with? c ":") :right
+            :else :left))
+        (split-table-row delim-line)))
+
+(defn- task-line [t]
+  (when (and (>= (count t) 6)
+             (contains? #{\- \* \+} (first t)))
+    (let [rest (str/triml (subs t 1))]
+      (when (str/starts-with? rest "[")
+        (let [close (str/index-of rest "]")
+              mark (when close (subs rest 1 close))
+              body (when (and close (< (inc close) (count rest)))
+                     (str/triml (subs rest (inc close))))]
+          (when (and mark (contains? #{"x" "X" " "} mark) (some? body))
+            {:checked? (contains? #{"x" "X"} mark) :body body}))))))
+
 (defn parse-blocks
-  "Parse markdown into blocks, one per significant line. Fenced code is one
-  block with verbatim lines and the fence's :lang; blank prose lines are
-  dropped. Inline syntax inside prose is parsed to :spans."
+  "Parse markdown into blocks: headings, quotes, task lists, bullets, numbered
+  items, horizontal rules, fenced code and pipe tables. Fenced code is one
+  block with verbatim lines and the fence's :lang; a table is one block of
+  :rows plus the delimiter's :aligns. Inline syntax inside prose is parsed to
+  :spans; blank prose lines become empty :text blocks (the chat renderer drops
+  them)."
   [text]
-  (let [in-code (volatile! false)
-        lang (volatile! nil)
-        buf (volatile! [])
-        flush! (fn []
-                 (let [ls (vec @buf)
-                       l @lang]
-                   (vreset! buf [])
-                   (vreset! lang nil)
-                   (when (seq ls) [{:type :code :lines ls :lang l}])))]
-    (vec
-     (concat
-      (mapcat
-       (fn [line]
-         (let [t (str/trim line)]
-           (cond
-             (str/starts-with? t "```")
-             (if @in-code
-               (do (vreset! in-code false) (flush!))
-               (do (vreset! in-code true)
-                   (vreset! lang (not-empty (str/trim (subs t 3))))
-                   []))
+  (let [lines (str/split-lines (str text))]
+    (loop [ls (seq lines)
+           out []
+           in-code? false
+           lang nil
+           code-buf []
+           tbl-rows []
+           tbl-aligns []]
+      (if-not ls
+        (cond-> out
+          (seq tbl-rows) (conj {:type :table :rows (vec tbl-rows) :aligns (vec tbl-aligns)})
+          (and in-code? (seq code-buf)) (conj {:type :code :lines (vec code-buf) :lang lang}))
+        (let [line (first ls)
+              t (str/trim line)
+              task (task-line t)]
+          (cond
+            in-code?
+            (if (str/starts-with? t "```")
+              (recur (next ls)
+                     (if (seq code-buf)
+                       (conj out {:type :code :lines (vec code-buf) :lang lang})
+                       out)
+                     false nil [] tbl-rows tbl-aligns)
+              (recur (next ls) out true lang (conj code-buf line) tbl-rows tbl-aligns))
 
-             @in-code
-             (do (vswap! buf conj line) [])
+            (str/starts-with? t "```")
+            (recur (next ls) out true (not-empty (str/trim (subs t 3))) [] tbl-rows tbl-aligns)
 
-             (str/starts-with? t "#")
-             (let [hashes (re-find #"^#+" t)]
-               [{:type :heading :level (count hashes)
-                 :spans (parse-inline (str/trim (subs t (count hashes))))}])
+            (seq tbl-rows)
+            (if (table-row? line)
+              (recur (next ls) out false nil [] (conj tbl-rows (split-table-row line)) tbl-aligns)
+              (recur ls
+                     (conj out {:type :table :rows (vec tbl-rows) :aligns (vec tbl-aligns)})
+                     false nil [] [] []))
 
-             (str/starts-with? t "> ")
-             [{:type :quote :spans (parse-inline (str/trim (subs t 2)))}]
+            (and (table-row? line)
+                 (some-> (second ls) table-delimiter?))
+            (recur (nnext ls) out false nil []
+                   [(split-table-row line)]
+                   (parse-table-aligns (second ls)))
 
-             (or (str/starts-with? t "- ")
-                 (str/starts-with? t "* ")
-                 (str/starts-with? t "+ "))
-             [{:type :bullet :spans (parse-inline (str/trim (subs t 2)))}]
+            (str/starts-with? t "#")
+            (let [hashes (re-find #"^#+" t)]
+              (recur (next ls)
+                     (conj out {:type :heading :level (count hashes)
+                                :spans (parse-inline (str/trim (subs t (count hashes))))})
+                     false nil [] tbl-rows tbl-aligns))
 
-             (re-find #"^\d+\.\s" t)
-             (let [nstr (re-find #"^\d+" t)]
-               [{:type :numbered :n (Long/parseLong nstr)
-                 :spans (parse-inline (str/trim (subs t (inc (str/index-of t ".")))))}])
+            (str/starts-with? t ">")
+            (recur (next ls)
+                   (conj out {:type :quote :spans (parse-inline (str/trim (subs t 1)))})
+                   false nil [] tbl-rows tbl-aligns)
 
-             :else
-             [{:type :text :spans (parse-inline line)}])))
-       (str/split-lines (str text)))
-      (when @in-code (flush!))))))
+            (hr-line? t)
+            (recur (next ls) (conj out {:type :hr}) false nil [] tbl-rows tbl-aligns)
+
+            task
+            (let [{:keys [checked? body]} task]
+              (recur (next ls)
+                     (conj out {:type :task :checked? checked? :spans (parse-inline body)})
+                     false nil [] tbl-rows tbl-aligns))
+
+            (or (str/starts-with? t "- ")
+                (str/starts-with? t "* ")
+                (str/starts-with? t "+ "))
+            (recur (next ls)
+                   (conj out {:type :bullet :spans (parse-inline (str/trim (subs t 2)))})
+                   false nil [] tbl-rows tbl-aligns)
+
+            (re-find #"^\d+\.\s" t)
+            (let [nstr (re-find #"^\d+" t)]
+              (recur (next ls)
+                     (conj out {:type :numbered :n (Long/parseLong nstr)
+                                :spans (parse-inline (str/trim (subs t (inc (str/index-of t ".")))))})
+                     false nil [] tbl-rows tbl-aligns))
+
+            :else
+            (recur (next ls)
+                   (conj out {:type :text :spans (parse-inline line)})
+                   false nil [] tbl-rows tbl-aligns)))))))
 
 ;; -- wrapping ---------------------------------------------------------------
 

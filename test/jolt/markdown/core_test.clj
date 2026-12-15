@@ -76,6 +76,19 @@
                          {:text "bb" :style #{:strong}}
                          {:text "cc" :style nil}] 3))))
 
+(deftest blocks-task
+  (is (= [{:type :task :checked? true :spans [{:text "done" :style nil}]}
+          {:type :task :checked? false :spans [{:text "todo" :style nil}]}]
+         (md/parse-blocks "- [x] done\n- [ ] todo"))))
+
+(deftest blocks-hr
+  (is (= [:hr] (map :type (md/parse-blocks "---"))))
+  (is (= [:hr] (map :type (md/parse-blocks "* * *")))))
+
+(deftest blocks-table
+  (is (= [{:type :table :rows [["a" "b"] ["1" "2"]] :aligns [:left :right]}]
+         (md/parse-blocks "| a | b |\n|---|----:|\n| 1 | 2 |"))))
+
 (let [s (run-tests)]
   (when (pos? (+ (:fail s) (:error s)))
     (System/exit 1)))
